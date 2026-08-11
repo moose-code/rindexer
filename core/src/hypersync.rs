@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::fmt::{self, Debug};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -52,13 +53,39 @@ const HEIGHT_CACHE_TTL: Duration = Duration::from_secs(2);
 /// client default of 10, with diminishing returns beyond.
 const DEFAULT_STREAM_CONCURRENCY: usize = 20;
 
+/// Target number of logs per historic `get_logs` window for density-adaptive sizing.
+/// Sparse windows widen toward this target so a quiet contract is not scanned in
+/// thousands of near-empty round trips; the target bounds how many logs a single
+/// window buffers in memory (~35MB on the wire arrow-compressed at ~36 bytes/log,
+/// roughly 350MB materialized as alloy logs — below what a single default 50k-block
+/// window already buffers on high-throughput chains).
+const ADAPTIVE_TARGET_LOGS_PER_WINDOW: u64 = 1_000_000;
+
+/// Maximum widening factor per step. Bounds the overshoot when a widened window
+/// lands on dense data right after an empty or sparse stretch.
+const ADAPTIVE_WINDOW_GROWTH_CAP: u64 = 8;
+
+/// Hard ceiling for density-adaptive windows, in blocks. HyperSync happily serves one
+/// request across tens of millions of empty blocks, so the ceiling is generous; it
+/// exists to bound the worst case where a window widened across an empty stretch lands
+/// on suddenly-dense data.
+const ADAPTIVE_WINDOW_CEILING: u64 = 10_000_000;
+
 pub struct HypersyncProvider {
     client: Client,
     /// Fallback provider used for everything HyperSync cannot serve.
     rpc: Arc<JsonRpcCachedProvider>,
     max_block_range: Option<U64>,
+    /// Whether `max_block_range` was set explicitly (in the hypersync config or on the
+    /// network). An explicit value is a promise about the widest request we make, so it
+    /// disables density-adaptive widening.
+    explicit_max_block_range: bool,
     stream_config: StreamConfig,
     height_cache: Mutex<Option<(Instant, u64)>>,
+    /// Whether the last `get_logs` was served by the RPC fallback rather than
+    /// HyperSync. Adaptive widening is suspended while RPC is serving, so a HyperSync
+    /// outage does not push RPC-sized requests past what the node can answer.
+    last_get_logs_via_rpc: AtomicBool,
 }
 
 impl Debug for HypersyncProvider {
@@ -117,6 +144,8 @@ pub async fn create_hypersync_provider(
         return Err(RetryClientError::InvalidClientChainId(url, chain_id, hypersync_chain_id));
     }
 
+    let explicit_max_block_range =
+        config.max_block_range.is_some() || network_max_block_range.is_some();
     let max_block_range = config
         .max_block_range
         .or(network_max_block_range)
@@ -145,8 +174,10 @@ pub async fn create_hypersync_provider(
         client,
         rpc,
         max_block_range,
+        explicit_max_block_range,
         stream_config,
         height_cache: Mutex::new(None),
+        last_get_logs_via_rpc: AtomicBool::new(false),
     }))
 }
 
@@ -309,6 +340,46 @@ impl ChainProvider for HypersyncProvider {
         self.max_block_range
     }
 
+    /// Density-adaptive window sizing: widen historic windows over sparse spans so a
+    /// quiet contract's history is covered in a handful of wide requests instead of
+    /// thousands of near-empty ones. Windows with data are sized so the next request
+    /// projects to roughly [`ADAPTIVE_TARGET_LOGS_PER_WINDOW`] logs at the observed
+    /// density; empty windows grow geometrically. Growth is capped per step so a
+    /// window widened across an empty stretch cannot overshoot arbitrarily far into
+    /// dense data, and the configured range is the floor, so dense contracts behave
+    /// exactly as before.
+    fn suggest_historic_block_range(
+        &self,
+        current: Option<U64>,
+        span: u64,
+        logs: usize,
+    ) -> Option<U64> {
+        // An explicit max_block_range is a promise about the widest request we make.
+        if self.explicit_max_block_range {
+            return current;
+        }
+        // While the RPC fallback is serving (outage, near-tip), suggesting
+        // HyperSync-sized windows would push requests past what the node can answer.
+        if self.last_get_logs_via_rpc.load(Ordering::Relaxed) {
+            return current;
+        }
+
+        let floor = self
+            .max_block_range
+            .map(|range| range.to::<u64>())
+            .unwrap_or(DEFAULT_HYPERSYNC_MAX_BLOCK_RANGE);
+        let span = span.max(1);
+
+        let projected = if logs == 0 {
+            span.saturating_mul(ADAPTIVE_WINDOW_GROWTH_CAP)
+        } else {
+            let ideal = ADAPTIVE_TARGET_LOGS_PER_WINDOW.saturating_mul(span) / logs as u64;
+            ideal.min(span.saturating_mul(ADAPTIVE_WINDOW_GROWTH_CAP))
+        };
+
+        Some(U64::from(projected.clamp(floor, ADAPTIVE_WINDOW_CEILING.max(floor))))
+    }
+
     fn chain_state_notification(&self) -> Option<Sender<ChainStateNotification>> {
         self.rpc.get_chain_state_notification()
     }
@@ -348,6 +419,7 @@ impl ChainProvider for HypersyncProvider {
         // The archive lags the chain head by a few blocks, so near-tip requests (live
         // indexing) go to the RPC node, which is authoritative for the head.
         if !self.covers_block(to_block).await {
+            self.last_get_logs_via_rpc.store(true, Ordering::Relaxed);
             return self.rpc.get_logs(event_filter).await;
         }
 
@@ -363,7 +435,10 @@ impl ChainProvider for HypersyncProvider {
         );
 
         match result {
-            Ok(logs) => Ok(logs),
+            Ok(logs) => {
+                self.last_get_logs_via_rpc.store(false, Ordering::Relaxed);
+                Ok(logs)
+            }
             Err(e) => {
                 // A HyperSync failure degrades to RPC rather than failing the fetch.
                 // This also covers a load-balanced instance lagging the height we
@@ -374,6 +449,7 @@ impl ChainProvider for HypersyncProvider {
                 warn!(
                     "HyperSync get_logs failed for blocks [{from_block}..{to_block}], falling back to RPC: {e:#}",
                 );
+                self.last_get_logs_via_rpc.store(true, Ordering::Relaxed);
                 self.rpc.get_logs(event_filter).await
             }
         }
@@ -459,9 +535,11 @@ mod tests {
         let provider = HypersyncProvider {
             client,
             rpc,
-            max_block_range: None,
+            max_block_range: Some(U64::from(DEFAULT_HYPERSYNC_MAX_BLOCK_RANGE)),
+            explicit_max_block_range: false,
             stream_config: StreamConfig::default(),
             height_cache: Mutex::new(None),
+            last_get_logs_via_rpc: AtomicBool::new(false),
         };
 
         (provider, asserter)
@@ -489,6 +567,78 @@ mod tests {
         let logs = provider.get_logs(&RindexerEventFilter::empty_for_test()).await.unwrap();
 
         assert!(logs.is_empty(), "expected the mocked RPC response, got {logs:?}");
+    }
+
+    const FLOOR: u64 = DEFAULT_HYPERSYNC_MAX_BLOCK_RANGE;
+
+    fn suggest(provider: &HypersyncProvider, span: u64, logs: usize) -> u64 {
+        provider
+            .suggest_historic_block_range(Some(U64::from(FLOOR)), span, logs)
+            .expect("hypersync always suggests a range")
+            .to::<u64>()
+    }
+
+    #[test]
+    fn adaptive_empty_window_grows_geometrically() {
+        let (provider, _asserter) = provider_with_unreachable_hypersync();
+        assert_eq!(suggest(&provider, FLOOR, 0), FLOOR * ADAPTIVE_WINDOW_GROWTH_CAP);
+    }
+
+    #[test]
+    fn adaptive_suggestion_survives_arc_dyn_dispatch() {
+        // The fetch loop holds providers as `Arc<dyn ChainProvider>`, whose forwarding
+        // impl must delegate this method — a defaulted trait method is NOT forwarded
+        // automatically and would silently disable adaptation.
+        let (provider, _asserter) = provider_with_unreachable_hypersync();
+        let provider: Arc<dyn ChainProvider> = Arc::new(provider);
+        let suggested =
+            provider.suggest_historic_block_range(Some(U64::from(FLOOR)), FLOOR, 0).unwrap();
+        assert_eq!(suggested.to::<u64>(), FLOOR * ADAPTIVE_WINDOW_GROWTH_CAP);
+    }
+
+    #[test]
+    fn adaptive_near_empty_window_is_growth_capped() {
+        let (provider, _asserter) = provider_with_unreachable_hypersync();
+        // One log in 50k blocks projects to an absurdly wide ideal window; the per-step
+        // growth cap keeps the ramp geometric.
+        assert_eq!(suggest(&provider, FLOOR, 1), FLOOR * ADAPTIVE_WINDOW_GROWTH_CAP);
+    }
+
+    #[test]
+    fn adaptive_sparse_window_projects_to_target_logs() {
+        let (provider, _asserter) = provider_with_unreachable_hypersync();
+        // 500k logs over 50k blocks: the next window targets ~1M logs => ~100k blocks.
+        assert_eq!(suggest(&provider, FLOOR, 500_000), 100_000);
+    }
+
+    #[test]
+    fn adaptive_dense_window_clamps_to_configured_floor() {
+        let (provider, _asserter) = provider_with_unreachable_hypersync();
+        // 5M logs over 50k blocks projects below the configured range; dense contracts
+        // keep today's behaviour.
+        assert_eq!(suggest(&provider, FLOOR, 5_000_000), FLOOR);
+    }
+
+    #[test]
+    fn adaptive_window_respects_ceiling() {
+        let (provider, _asserter) = provider_with_unreachable_hypersync();
+        assert_eq!(suggest(&provider, 5_000_000, 0), ADAPTIVE_WINDOW_CEILING);
+    }
+
+    #[test]
+    fn adaptive_disabled_when_max_block_range_is_explicit() {
+        let (mut provider, _asserter) = provider_with_unreachable_hypersync();
+        provider.explicit_max_block_range = true;
+        let current = Some(U64::from(123_456u64));
+        assert_eq!(provider.suggest_historic_block_range(current, FLOOR, 0), current);
+    }
+
+    #[test]
+    fn adaptive_suspended_while_rpc_fallback_is_serving() {
+        let (provider, _asserter) = provider_with_unreachable_hypersync();
+        provider.last_get_logs_via_rpc.store(true, Ordering::Relaxed);
+        let current = Some(U64::from(FLOOR));
+        assert_eq!(provider.suggest_historic_block_range(current, FLOOR, 0), current);
     }
 
     #[tokio::test]

@@ -66,6 +66,24 @@ pub trait ChainProvider: Send + Sync + Debug {
     fn max_block_range(&self) -> Option<U64>;
     fn chain_state_notification(&self) -> Option<Sender<ChainStateNotification>>;
 
+    /// Called after a successful historic `get_logs` request so the provider can adapt
+    /// the block range of the *next* request to the observed data density. `span` is the
+    /// number of blocks the completed request covered and `logs` how many logs it
+    /// returned.
+    ///
+    /// The default keeps the current limitation, which is correct for RPC providers
+    /// whose range limits are server-imposed. Providers that can serve arbitrarily wide
+    /// ranges (HyperSync) override this to widen over sparse spans.
+    fn suggest_historic_block_range(
+        &self,
+        current: Option<U64>,
+        span: u64,
+        logs: usize,
+    ) -> Option<U64> {
+        let _ = (span, logs);
+        current
+    }
+
     async fn get_latest_block(&self) -> Result<Option<Arc<AnyRpcBlock>>, ProviderError>;
     async fn get_block_number(&self) -> Result<U64, ProviderError>;
     async fn get_logs(&self, event_filter: &RindexerEventFilter)
@@ -849,6 +867,17 @@ impl<T: ChainProvider + ?Sized> ChainProvider for Arc<T> {
 
     fn chain_state_notification(&self) -> Option<Sender<ChainStateNotification>> {
         (**self).chain_state_notification()
+    }
+
+    // Must be forwarded explicitly: without this, `Arc<dyn ChainProvider>` would use
+    // the trait's default body and silently drop the inner provider's override.
+    fn suggest_historic_block_range(
+        &self,
+        current: Option<U64>,
+        span: u64,
+        logs: usize,
+    ) -> Option<U64> {
+        (**self).suggest_historic_block_range(current, span, logs)
     }
 
     async fn get_latest_block(&self) -> Result<Option<Arc<AnyRpcBlock>>, ProviderError> {

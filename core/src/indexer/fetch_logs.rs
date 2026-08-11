@@ -430,8 +430,21 @@ async fn fetch_historic_logs_stream<P: ChainProvider>(
             );
 
             let logs_empty = logs.is_empty();
+            let logs_len = logs.len();
             // clone here over the full logs way less overhead
             let last_log = logs.last().cloned();
+
+            // A successful fetch is a density measurement: providers that can serve
+            // arbitrarily wide ranges use it to widen the next request over sparse
+            // spans (see `ChainProvider::suggest_historic_block_range`). The updated
+            // limitation is carried per event stream via the returned result, so each
+            // contract adapts to its own density.
+            let span = to_block.saturating_sub(from_block).to::<u64>().saturating_add(1);
+            let max_block_range_limitation = cached_provider.suggest_historic_block_range(
+                max_block_range_limitation,
+                span,
+                logs_len,
+            );
 
             if !logs_empty {
                 info!(
